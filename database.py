@@ -114,6 +114,46 @@ async def init_db() -> None:
                 FOREIGN KEY (song_id) REFERENCES songs (song_id) ON DELETE CASCADE
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS broadcasts (
+                broadcast_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                admin_id INTEGER NOT NULL,
+                source_chat_id INTEGER NOT NULL,
+                source_message_id INTEGER NOT NULL,
+                buttons_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'running',
+                total_users INTEGER NOT NULL DEFAULT 0,
+                sent_count INTEGER NOT NULL DEFAULT 0,
+                failed_count INTEGER NOT NULL DEFAULT 0,
+                last_user_id INTEGER NOT NULL DEFAULT 0,
+                progress_chat_id INTEGER,
+                progress_message_id INTEGER,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS broadcast_failures (
+                broadcast_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                error_code TEXT NOT NULL,
+                retryable INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (broadcast_id, user_id),
+                FOREIGN KEY (broadcast_id) REFERENCES broadcasts (broadcast_id) ON DELETE CASCADE
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS daily_stats (
+                stat_date TEXT PRIMARY KEY,
+                search_requests INTEGER NOT NULL DEFAULT 0,
+                link_requests INTEGER NOT NULL DEFAULT 0,
+                video_requests INTEGER NOT NULL DEFAULT 0,
+                successful_requests INTEGER NOT NULL DEFAULT 0,
+                failed_requests INTEGER NOT NULL DEFAULT 0,
+                lyrics_requests INTEGER NOT NULL DEFAULT 0
+            )
+            """,
         ]
     )
 
@@ -122,6 +162,12 @@ async def init_db() -> None:
     columns = {row[1] for row in info.rows}
     if "channel_message_id" not in columns:
         await client.execute("ALTER TABLE songs ADD COLUMN channel_message_id INTEGER;")
+
+    # Safe check in case an existing Turso users table lacks last_active_at
+    u_info = await client.execute("PRAGMA table_info(users);")
+    u_columns = {row[1] for row in u_info.rows}
+    if "last_active_at" not in u_columns:
+        await client.execute("ALTER TABLE users ADD COLUMN last_active_at TIMESTAMP;")
 
 
 # ---------------------------------------------------------------------------
@@ -136,7 +182,7 @@ async def register_user(user_id: int) -> bool:
     """
     client = _get_client()
     rs = await client.execute(
-        "INSERT OR IGNORE INTO users (user_id) VALUES (?)",
+        "INSERT OR IGNORE INTO users (user_id, last_active_at) VALUES (?, CURRENT_TIMESTAMP)",
         [user_id],
     )
     is_new = rs.rows_affected > 0
@@ -454,3 +500,312 @@ async def get_playlist_songs(playlist_id: int) -> list[dict[str, Any]]:
         [playlist_id],
     )
     return [_row_to_dict(rs.columns, row) for row in rs.rows]
+
+
+# ---------------------------------------------------------------------------
+# Broadcasts
+# ---------------------------------------------------------------------------
+
+
+async def count_users() -> int:
+    """Return total number of registered users."""
+    client = _get_client()
+    rs = await client.execute("SELECT COUNT(*) FROM users")
+    return int(rs.rows[0][0]) if rs.rows else 0
+
+
+async def fetch_users_batch(after_user_id: int = 0, limit: int = 50) -> list[int]:
+    """Fetch the next batch of registered user IDs using keyset pagination."""
+    client = _get_client()
+    rs = await client.execute(
+        "SELECT user_id FROM users WHERE user_id > ? ORDER BY user_id ASC LIMIT ?",
+        [after_user_id, limit],
+    )
+    return [int(row[0]) for row in rs.rows]
+
+
+async def create_broadcast(
+    *,
+    admin_id: int,
+    source_chat_id: int,
+    source_message_id: int,
+    buttons_json: str,
+    total_users: int,
+) -> int:
+    """Insert a new broadcast campaign record with status='running'."""
+    client = _get_client()
+    rs = await client.execute(
+        """
+        INSERT INTO broadcasts (
+            admin_id, source_chat_id, source_message_id, buttons_json,
+            status, total_users, sent_count, failed_count, last_user_id
+        )
+        VALUES (?, ?, ?, ?, 'running', ?, 0, 0, 0)
+        """,
+        [admin_id, source_chat_id, source_message_id, buttons_json, total_users],
+    )
+    return int(rs.last_insert_rowid)
+
+
+async def get_broadcast(broadcast_id: int) -> dict[str, Any] | None:
+    """Return a single broadcast record by ID."""
+    client = _get_client()
+    rs = await client.execute(
+        """
+        SELECT broadcast_id, admin_id, source_chat_id, source_message_id,
+               buttons_json, status, total_users, sent_count, failed_count,
+               last_user_id, progress_chat_id, progress_message_id,
+               created_at, updated_at
+        FROM broadcasts
+        WHERE broadcast_id = ?
+        """,
+        [broadcast_id],
+    )
+    return _row_to_dict(rs.columns, rs.rows[0]) if rs.rows else None
+
+
+async def get_active_broadcast() -> dict[str, Any] | None:
+    """Return the currently running broadcast campaign, if any."""
+    client = _get_client()
+    rs = await client.execute(
+        """
+        SELECT broadcast_id, admin_id, source_chat_id, source_message_id,
+               buttons_json, status, total_users, sent_count, failed_count,
+               last_user_id, progress_chat_id, progress_message_id,
+               created_at, updated_at
+        FROM broadcasts
+        WHERE status = 'running'
+        ORDER BY broadcast_id DESC
+        LIMIT 1
+        """
+    )
+    return _row_to_dict(rs.columns, rs.rows[0]) if rs.rows else None
+
+
+async def update_broadcast_progress(
+    broadcast_id: int,
+    *,
+    last_user_id: int,
+    sent_count: int,
+    failed_count: int,
+    progress_chat_id: int | None = None,
+    progress_message_id: int | None = None,
+    status: str | None = None,
+) -> None:
+    """Persist campaign progress checkpoint after a batch (minimal writes)."""
+    client = _get_client()
+    fields = [
+        "last_user_id = ?",
+        "sent_count = ?",
+        "failed_count = ?",
+        "updated_at = CURRENT_TIMESTAMP",
+    ]
+    params: list[Any] = [last_user_id, sent_count, failed_count]
+
+    if progress_chat_id is not None:
+        fields.append("progress_chat_id = ?")
+        params.append(progress_chat_id)
+    if progress_message_id is not None:
+        fields.append("progress_message_id = ?")
+        params.append(progress_message_id)
+    if status is not None:
+        fields.append("status = ?")
+        params.append(status)
+
+    params.append(broadcast_id)
+    await client.execute(
+        f"UPDATE broadcasts SET {', '.join(fields)} WHERE broadcast_id = ?",
+        params,
+    )
+
+
+async def record_broadcast_failures(
+    broadcast_id: int,
+    failures: list[tuple[int, str, bool]],
+) -> None:
+    """Batch-insert failed delivery rows for a broadcast."""
+    if not failures:
+        return
+    client = _get_client()
+    await client.batch(
+        [
+            (
+                """
+                INSERT INTO broadcast_failures (broadcast_id, user_id, error_code, retryable, attempts)
+                VALUES (?, ?, ?, ?, 1)
+                ON CONFLICT(broadcast_id, user_id) DO UPDATE SET
+                    error_code = excluded.error_code,
+                    retryable = excluded.retryable,
+                    attempts = broadcast_failures.attempts + 1
+                """,
+                [broadcast_id, uid, code, 1 if retryable else 0],
+            )
+            for uid, code, retryable in failures
+        ]
+    )
+
+
+async def fetch_retryable_failures_batch(
+    broadcast_id: int,
+    after_user_id: int = 0,
+    limit: int = 25,
+) -> list[int]:
+    """Fetch retryable failed user IDs in small cursor batches."""
+    client = _get_client()
+    rs = await client.execute(
+        """
+        SELECT user_id
+        FROM broadcast_failures
+        WHERE broadcast_id = ? AND retryable = 1 AND user_id > ?
+        ORDER BY user_id ASC
+        LIMIT ?
+        """,
+        [broadcast_id, after_user_id, limit],
+    )
+    return [int(row[0]) for row in rs.rows]
+
+
+async def delete_broadcast_failures(broadcast_id: int, user_ids: list[int]) -> None:
+    """Batch-delete failure rows for users whose retry succeeded."""
+    if not user_ids:
+        return
+    client = _get_client()
+    await client.batch(
+        [
+            (
+                "DELETE FROM broadcast_failures WHERE broadcast_id = ? AND user_id = ?",
+                [broadcast_id, uid],
+            )
+            for uid in user_ids
+        ]
+    )
+
+
+async def get_failure_breakdown(broadcast_id: int) -> dict[str, int]:
+    """Return aggregate counts of recorded failures by category plus retryable count."""
+    client = _get_client()
+    rs = await client.execute(
+        """
+        SELECT error_code, retryable, COUNT(*) AS cnt
+        FROM broadcast_failures
+        WHERE broadcast_id = ?
+        GROUP BY error_code, retryable
+        """,
+        [broadcast_id],
+    )
+    counts: dict[str, int] = {"retryable": 0}
+    for code, retryable, cnt in rs.rows:
+        counts[str(code)] = counts.get(str(code), 0) + int(cnt)
+        if int(retryable) == 1:
+            counts["retryable"] += int(cnt)
+    return counts
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Admin Analytics (single-row-per-day counters + DB aggregation)
+# ---------------------------------------------------------------------------
+
+_ALLOWED_STAT_COLUMNS: frozenset[str] = frozenset(
+    {
+        "search_requests",
+        "link_requests",
+        "video_requests",
+        "successful_requests",
+        "failed_requests",
+        "lyrics_requests",
+    }
+)
+
+
+async def record_user_activity(user_id: int) -> None:
+    """Update last_active_at for an existing user on meaningful requests only."""
+    client = _get_client()
+    await client.execute(
+        "UPDATE users SET last_active_at = CURRENT_TIMESTAMP WHERE user_id = ?",
+        [user_id],
+    )
+
+
+async def increment_stat(column: str) -> None:
+    """Atomically increment a single daily counter column in daily_stats."""
+    if column not in _ALLOWED_STAT_COLUMNS:
+        raise ValueError(f"Unsupported stat column: {column}")
+    client = _get_client()
+    await client.execute(
+        f"""
+        INSERT INTO daily_stats (stat_date, {column})
+        VALUES (date('now'), 1)
+        ON CONFLICT(stat_date) DO UPDATE SET {column} = {column} + 1
+        """
+    )
+
+
+async def get_admin_stats() -> dict[str, int]:
+    """Compute all /admin analytics via SQL aggregation (never loads rows into RAM)."""
+    client = _get_client()
+    results = await client.batch(
+        [
+            """
+            SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN COALESCE(last_active_at, created_at) >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN COALESCE(last_active_at, created_at) >= datetime('now', '-7 days') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN date(created_at) = date('now') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-7 days') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-30 days') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN COALESCE(last_active_at, created_at) < datetime('now', '-30 days') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN COALESCE(last_active_at, created_at) >= datetime('now', '-7 days') AND created_at < datetime('now', '-7 days') THEN 1 ELSE 0 END), 0)
+            FROM users
+            """,
+            """
+            SELECT
+                COALESCE(SUM(search_requests), 0),
+                COALESCE(SUM(link_requests), 0),
+                COALESCE(SUM(video_requests), 0),
+                COALESCE(SUM(successful_requests), 0),
+                COALESCE(SUM(failed_requests), 0),
+                COALESCE(SUM(lyrics_requests), 0),
+                COALESCE(SUM(CASE WHEN stat_date = date('now') THEN search_requests + link_requests + video_requests ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN stat_date >= date('now', '-6 days') THEN search_requests + link_requests + video_requests ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN stat_date >= date('now', '-29 days') THEN search_requests + link_requests + video_requests ELSE 0 END), 0)
+            FROM daily_stats
+            """,
+            "SELECT COUNT(*) FROM favorites",
+            "SELECT COUNT(*) FROM playlists",
+            "SELECT COUNT(*) FROM playlist_songs",
+        ]
+    )
+
+    u_row = results[0].rows[0] if results[0].rows else (0,) * 8
+    s_row = results[1].rows[0] if results[1].rows else (0,) * 9
+    fav_count = int(results[2].rows[0][0]) if results[2].rows else 0
+    pl_count = int(results[3].rows[0][0]) if results[3].rows else 0
+    pl_songs_count = int(results[4].rows[0][0]) if results[4].rows else 0
+
+    search_req = int(s_row[0] or 0)
+    link_req = int(s_row[1] or 0)
+    video_req = int(s_row[2] or 0)
+
+    return {
+        "total_users": int(u_row[0] or 0),
+        "active_24h": int(u_row[1] or 0),
+        "active_7d": int(u_row[2] or 0),
+        "new_today": int(u_row[3] or 0),
+        "new_7d": int(u_row[4] or 0),
+        "new_30d": int(u_row[5] or 0),
+        "inactive_30d": int(u_row[6] or 0),
+        "returning_7d": int(u_row[7] or 0),
+        "total_requests": search_req + link_req + video_req,
+        "search_requests": search_req,
+        "link_requests": link_req,
+        "video_requests": video_req,
+        "successful_requests": int(s_row[3] or 0),
+        "failed_requests": int(s_row[4] or 0),
+        "lyrics_requests": int(s_row[5] or 0),
+        "requests_today": int(s_row[6] or 0),
+        "requests_7d": int(s_row[7] or 0),
+        "requests_30d": int(s_row[8] or 0),
+        "favorites_saved": fav_count,
+        "playlists_created": pl_count,
+        "playlist_songs": pl_songs_count,
+    }

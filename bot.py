@@ -26,6 +26,13 @@ from config import (
     validate_config,
 )
 from database import close_db, init_db
+from handlers.admin import admin_command
+from handlers.broadcast import (
+    broadcast_callback,
+    broadcast_command,
+    broadcast_message_interceptor,
+    notify_pending_broadcast,
+)
 from handlers.commands import help_handler, start_command
 from handlers.library import (
     cancel_command,
@@ -110,6 +117,7 @@ async def post_init(application: Application) -> None:
         logger.warning(
             "STORAGE_CHANNEL_ID is not set; using direct file_id caching."
         )
+    await notify_pending_broadcast(application)
 
 
 async def post_shutdown(application: Application) -> None:
@@ -134,6 +142,13 @@ def build_application() -> Application:
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("help", help_handler))
     application.add_handler(CommandHandler("cancel", cancel_command))
+    application.add_handler(CommandHandler("admin", admin_command))
+    application.add_handler(CommandHandler("broadcast", broadcast_command))
+
+    # Broadcast inline callbacks (admin-only)
+    application.add_handler(
+        CallbackQueryHandler(broadcast_callback, pattern=r"^bc:.+$")
+    )
 
     # Persistent Reply Keyboard buttons
     application.add_handler(
@@ -220,6 +235,14 @@ def build_application() -> Application:
     )
     menu_filter = filters.Regex(
         f"^({'|'.join(re.escape(b) for b in (BTN_HELP, BTN_FAVORITES, BTN_PLAYLISTS))})$"
+    )
+    # High-priority interceptor for active admin /broadcast draft input
+    application.add_handler(
+        MessageHandler(
+            filters.ALL & ~filters.COMMAND & ~menu_filter,
+            broadcast_message_interceptor,
+        ),
+        group=-1,
     )
     application.add_handler(
         MessageHandler(

@@ -32,6 +32,18 @@ STORAGE_CHANNEL_ID: int | str | None = _parse_channel_id(
     os.getenv("STORAGE_CHANNEL_ID", "")
 )
 
+
+def _parse_admin_ids(raw: str) -> frozenset[int]:
+    ids: set[int] = set()
+    for part in raw.split(","):
+        token = part.strip()
+        if token and token.isdigit():
+            ids.add(int(token))
+    return frozenset(ids)
+
+
+ADMIN_IDS: frozenset[int] = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
+
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 # Persistent Reply Keyboard button labels

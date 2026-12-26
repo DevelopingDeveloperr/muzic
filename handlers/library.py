@@ -682,8 +682,10 @@ async def cancel_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
-    """Cancel any pending text prompt (e.g., creating a playlist)."""
-    if context.user_data.pop(USER_DATA_AWAITING_PL_NAME, None):
+    """Cancel any pending text prompt (e.g., creating a playlist or broadcast)."""
+    cancelled_pl = context.user_data.pop(USER_DATA_AWAITING_PL_NAME, None) is not None
+    cancelled_bc = context.user_data.pop("broadcast_draft", None) is not None
+    if cancelled_pl or cancelled_bc:
         if update.message:
             await update.message.reply_text("Cancelled.")
     elif update.message:

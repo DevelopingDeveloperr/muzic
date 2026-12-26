@@ -8,7 +8,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
-from database import get_song, update_song_telegraph_url
+from database import get_song, increment_stat, record_user_activity, update_song_telegraph_url
 from services.lyrics_service import fetch_lyrics, publish_lyrics_page
 
 logger = logging.getLogger(__name__)
@@ -46,6 +46,11 @@ async def lyrics_callback(
     if not song:
         await query.answer("Song not found in database.", show_alert=True)
         return
+
+    user = update.effective_user
+    if user:
+        await record_user_activity(user.id)
+    await increment_stat("lyrics_requests")
 
     telegraph_url = song.get("telegraph_url")
     if not telegraph_url:

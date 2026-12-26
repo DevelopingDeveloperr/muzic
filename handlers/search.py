@@ -14,6 +14,7 @@ from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from config import BTN_FAVORITES, BTN_HELP, BTN_PLAYLISTS
+from database import increment_stat, record_user_activity
 from handlers.library import consume_pending_playlist_name
 from handlers.media import send_or_cache_track
 from services.ytdlp_service import format_duration, search_tracks
@@ -282,6 +283,11 @@ async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not query or query in MENU_BUTTONS:
         return
 
+    user = update.effective_user
+    if user:
+        await record_user_activity(user.id)
+    await increment_stat("search_requests")
+
     status_msg = await message.reply_text(
         f"Searching for <i>{html.escape(query)}</i>...",
         parse_mode=ParseMode.HTML,
@@ -386,6 +392,7 @@ async def search_pick_callback(
 
     track = results[index]
     await query.answer(f"Fetching: {track['title']}")
+    await record_user_activity(user.id)
 
     if query.message:
         await send_or_cache_track(

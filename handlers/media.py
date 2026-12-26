@@ -31,8 +31,10 @@ from telegram.ext import ContextTypes
 from config import DOWNLOAD_DIR, STORAGE_CHANNEL_ID
 from database import (
     get_song,
+    increment_stat,
     is_favorite,
     register_user,
+    record_user_activity,
     update_song_file_id,
     update_song_storage,
     upsert_song,
@@ -435,6 +437,7 @@ async def send_or_cache_track(
             if cached and (cached.get("channel_message_id") or cached.get("file_id")):
                 sent = await _send_cached_audio(message, user_id, cached, bot=tg_bot)
                 if sent:
+                    await increment_stat("successful_requests")
                     return sent
 
         # 2. For pasted URLs without a known song_id, resolve metadata to check cache first
@@ -448,6 +451,7 @@ async def send_or_cache_track(
             if cached and (cached.get("channel_message_id") or cached.get("file_id")):
                 sent = await _send_cached_audio(message, user_id, cached, bot=tg_bot)
                 if sent:
+                    await increment_stat("successful_requests")
                     await _safe_delete(status_msg)
                     return sent
 
@@ -576,10 +580,12 @@ async def send_or_cache_track(
             await tracker.flush()
 
         await _safe_delete(status_msg)
+        await increment_stat("successful_requests")
         return sent
 
     except Exception:
         logger.exception("Failed to send or cache track (song_id=%s, url=%s)", song_id, target_url)
+        await increment_stat("failed_requests")
         error_text = (
             "Failed to download this track. Please check the link and try again."
         )
@@ -614,6 +620,9 @@ async def link_download_handler(
     if not await asyncio.to_thread(_is_safe_public_url, url):
         await message.reply_text("Invalid or unsupported URL.")
         return
+
+    await record_user_activity(user.id)
+    await increment_stat("link_requests")
 
     await send_or_cache_track(
         message=message,
@@ -654,6 +663,8 @@ async def video_audio_handler(
         return
 
     await register_user(user.id)
+    await record_user_activity(user.id)
+    await increment_stat("video_requests")
 
     status_msg = await message.reply_text("Extracting audio...")
 
@@ -716,9 +727,11 @@ async def video_audio_handler(
             await update_song_file_id(song_id, sent.audio.file_id)
 
         await _safe_delete(status_msg)
+        await increment_stat("successful_requests")
 
     except Exception:
         logger.exception("Failed to extract audio from video (song_id=%s)", song_id)
+        await increment_stat("failed_requests")
         error_text = (
             "Failed to extract audio from this video. "
             "Make sure it contains an audio track."
